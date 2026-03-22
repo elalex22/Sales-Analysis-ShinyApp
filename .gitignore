@@ -1,0 +1,15 @@
+# --- R básicos ---
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+
+# --- Salidas de Renderizado ---
+# No subimos el HTML generado, solo el código fuente .Rmd
+*.html
+*.pdf
+*.docx
+
+# --- Archivos Temporales de Sistema ---
+.DS_Store
+Thumbs.db

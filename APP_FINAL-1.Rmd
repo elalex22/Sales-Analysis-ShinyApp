@@ -1,0 +1,632 @@
+  ---
+title: "e"
+author: "marcos"
+date: "`r Sys.Date()`"
+output: html_document
+---
+```{r}
+
+# — Librerías ----------------------
+library(shiny)
+library(shinyjs)            # useShinyjs()
+library(shinyWidgets)
+library(shinycssloaders)    # withSpinner()
+library(bslib)
+library(DT)
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(plotly)
+library(lubridate)
+library(tibble)
+library(INLA)
+library(tidyverse)
+
+# — Tema Bootstrap ------------------
+theme_bs <- bs_theme(
+  version      = 5,
+  bootswatch   = "flatly",
+  primary      = "#00b300",
+  secondary    = "#007700",
+  base_font    = font_google("Inter"),
+  heading_font = font_google("Prompt"),
+  "nav-link-color"        = "#00b300",
+  "nav-link-hover-color"  = "#00b300",
+  "nav-tabs-link-active-border-color" = "#00b300"
+)
+
+# — Funciones globales (Market Share) —
+diagnose_data <- function(df) {
+  d <- list()
+  if ("date"  %in% names(df)) { n <- sum(is.na(df$date));  if (n>0) d$date  <- paste("Fechas inválidas:",n) }
+  if ("brand" %in% names(df)) { b <- n_distinct(df$brand); if (b<2) d$brand <- paste("Sólo",b,"marca(s)") }
+  if ("sales" %in% names(df)) { s <- sum(is.na(df$sales)|df$sales<=0); if (s>0) d$sales <- paste("Ventas inválidas:",s) }
+  if ("price" %in% names(df)) { p <- sum(is.na(df$price)|df$price<=0); if (p>0) d$price <- paste("Precios inválidos:",p) }
+  d
+}
+validate_columns <- function(df, map) {
+  e <- list()
+  if (!is.null(map$date)) {
+    td <- try(as.Date(df[[map$date]]), silent=TRUE)
+    if (inherits(td,"try-error") || any(is.na(td)&!is.na(df[[map$date]])))
+      e$date <- paste("Fecha no convertible:", map$date)
+  }
+  if (!is.null(map$sales)) {
+    ts <- suppressWarnings(as.numeric(df[[map$sales]]))
+    if (any(is.na(ts)&!is.na(df[[map$sales]])))
+      e$sales <- paste("Ventas no numéricas:", map$sales)
+  }
+  if (!is.null(map$price)) {
+    tp <- suppressWarnings(as.numeric(df[[map$price]]))
+    if (any(is.na(tp)&!is.na(df[[map$price]])))
+      e$price <- paste("Precios no numéricos:", map$price)
+  }
+  if (!is.null(map$brand) && n_distinct(df[[map$brand]])<2)
+    e$brand <- paste("Menos de 2 marcas en:", map$brand)
+  e
+}
+estimate_price_elasticity <- function(data) {
+  d2 <- data %>%
+    mutate(
+      week_num  = as.numeric(week - min(week)),
+      log_sales = log(sales + 1),
+      log_price = log(price)
+    )
+  brands <- unique(d2$brand)
+  out <- tibble(brand=brands, elasticity=NA_real_)
+  for (b in brands) {
+    fit <- try(lm(log_sales ~ log_price + week_num, data=filter(d2,brand==b)), silent=TRUE)
+    val <- if (!inherits(fit,"try-error")) coef(fit)["log_price"] else NA_real_
+    out$elasticity[out$brand==b] <- val
+  }
+  out %>%
+    mutate(elasticity = replace_na(elasticity, -1)) %>%
+    mutate(elasticity = case_when(
+      elasticity > 0  ~ -0.5,
+      elasticity < -5 ~ -5,
+      TRUE            ~ elasticity
+    ))
+}
+
+simulate_market_share <- function(data, target_brand, price_change_pct, elasticities) {
+  latest_week <- max(data$week)
+  baseline_data <- data %>% filter(week == latest_week)
+
+  simulation_result <- baseline_data %>%
+    left_join(elasticities, by = "brand") %>%
+    mutate(
+      price_change = if_else(brand == target_brand, price_change_pct, 0),
+      sales_change = price_change * elasticity,
+      simulated_sales = pmax(sales * (1 + sales_change/100), 0)
+    ) %>%
+    mutate(
+      baseline_market_share = sales / sum(sales),
+      simulated_market_share = simulated_sales / sum(simulated_sales),
+      market_share_change = simulated_market_share - baseline_market_share,
+      market_share_change_pct = (market_share_change / baseline_market_share) * 100
+    )
+
+  return(simulation_result)
+}
+
+
+# — Funciones globales (Game Theory) —
+
+simulate_bayes <- function(df, wk, sup, marcas, tipos, prior_sd) {
+  sub <- df %>% filter(custom_week==wk, supermarket==sup, brand %in% marcas)
+  pm  <- sub %>% group_by(brand) %>%
+    summarise(mean_price=mean(price_per_unit, na.rm=TRUE), .groups="drop") %>%
+    deframe()
+  base <- c(agresivo=0.85, moderado=1, conservador=1.15)
+  alpha<-2; Nsim<-500; n_b<-length(marcas)
+  M <- matrix(nrow=n_b,ncol=Nsim)
+  for(i in seq_along(marcas)) {
+    mu    <- pm[marcas[i]] * base[tipos[marcas[i]]]
+    sigma <- pm[marcas[i]] * prior_sd
+    M[i,]  <- rnorm(Nsim, mu, sigma)
+  }
+  U     <- exp(-alpha * M)
+  share <- sweep(U,2,colSums(U),"/")
+  tibble(
+    Marca                     = marcas,
+    Precio_esperado           = rowMeans(M),
+    Market_share_estimado_pct = round(100 * rowMeans(share), 2),
+    lo_pct                    = round(100 * apply(share,1,quantile,0.05),2),
+    hi_pct                    = round(100 * apply(share,1,quantile,0.95),2)
+  )
+}
+
+# — UI -------------------------
+ui <- navbarPage(
+  title    = div(icon("chart-line"), "Sales Analysis & Market Share"),
+  theme    = theme_bs,
+  id       = "main_nav",
+  selected = "Welcome",
+  header   = tagList(
+    useShinyjs(),
+    tags$head(
+      tags$style(HTML("
+        /* ---------- Welcome ---------- */
+        .welcome {
+          height: 100vh;
+          display: flex;
+          flex-direction: column;
+          justify-content: center;
+          align-items: center;
+          text-align: center;
+          background: #222;
+          color: #eee;
+        }
+        .welcome h1 {
+          color: #00cc44;
+          margin-bottom: 25px;
+        }
+        .welcome p { max-width: 800px; }
+        .btn-go {
+          background: #00cc44;
+          color: #fff;
+          padding: 15px 30px;
+          font-size: 20px;
+          border: none;
+          border-radius: 5px;
+          cursor: pointer;
+        }
+        .btn-go:hover { background: #009933; }
+
+        /* ---------- Pricing ---------- */
+        .pricing {
+          height: 100vh;
+          display: flex;
+          flex-direction: column;
+          justify-content: center;
+          align-items: center;
+          text-align: center;
+          background: #222;
+          color: #0f0;
+        }
+        .plan-row  { width: 90%; max-width: 1000px; }
+        .plan-card { padding: 30px; border-radius: 10px; }
+        .plan-card h3 { font-weight: 700; }
+        .plan-card h1 { font-size: 46px; margin: 15px 0; }
+        .plan-card p  { font-size: 14px; margin-bottom: 25px; color: #eee; }
+        .btn-plan  { font-size: 18px; padding: 8px 25px; border-radius: 6px; }
+
+        /* ---------- NavBar: color y subrayado de la pestaña activa ---------- */
+        .navbar-nav .nav-link.active,
+        .navbar-nav .show > .nav-link {
+          color: #00cc44 !important;                 /* texto de la pestaña activa */
+          border-bottom: 2px solid #00cc44 !important; /* subrayado */
+        }
+        .navbar-nav .nav-link:hover {
+          color: #00cc44!important;                 /* color al pasar el ratón */
+        }
+      "))
+    )
+  ),
+
+
+  ## ---------------- WELCOME ---------------- ##
+  tabPanel("Welcome", value="Welcome",
+    div(class="welcome",
+        h1("From Rags to Riches"),
+        p("Imagine going from the unknown, drowning in failures, to dominating the market like a true king. Armed with real-time data, you'll crush the competition and claim your market share. This is your shot to turn your life and business upside down, breaking every boundary and rewriting the rules of success. It's time to leave mediocrity behind and build your empire from the ground."),
+        actionButton("go_app", "START NOW", class="btn-go")
+    )
+  ),
+
+  ## ---------------- PRICING ---------------- ##
+  tabPanel("Pricing", value="Pricing",
+    div(class="pricing",
+      h2(style="margin-bottom:40px;","Choose Your Plan"),
+      div(class="row plan-row",
+        div(class="col-md-6 mb-4",
+          div(class="plan-card bg-success text-white",
+            h3("Monthly Plan"),
+            h1("€0 per month"),
+            p("No MarketShare Premium, no discount"),
+            actionButton("plan_month", "Select", class="btn btn-light btn-plan")
+          )
+        ),
+        div(class="col-md-6 mb-4",
+          div(class="plan-card bg-primary text-white",
+            h3("Annual Plan"),
+            h1("€1000 per month"),
+            p("Full MarketShare Premium, all discounts, and exclusive features"),
+            actionButton("plan_year", "Select", class="btn btn-light btn-plan")
+          )
+        )
+      )
+    )
+  ),
+  
+  ## -------------- REQUIREMENTS -------------- ##
+tabPanel("Requirements", value = "Requirements",
+  div(class = "pricing",   # reciclamos la misma estética oscura
+    h2(style = "margin-bottom:30px;", "BBDD requirements:"),
+    tags$table(class = "table table-dark table-hover",
+      tags$thead(
+        tags$tr(
+          tags$th("Variables"), tags$th(), tags$th("Description")
+        )
+      ),
+      tags$tbody(
+        tags$tr(tags$td("Date"),  tags$td(), tags$td("Weekly date with the format (YY/MM/DD)")),
+        tags$tr(tags$td("Brand"), tags$td(), tags$td("Name of the brand")),
+        tags$tr(tags$td("Sales"), tags$td(), tags$td("Total sales in USD")),
+        tags$tr(tags$td("Price"),  tags$td(), tags$td("Total number of packs sold"))
+      )
+    ),
+    actionButton("req_go", "Start with the app", class = "btn btn-success btn-plan",
+                 style = "margin-top:20px;")
+  )
+),
+
+  
+  # — Sales Dashboard —
+  tabPanel("Sales Dashboard", value="Sales Dashboard",
+    sidebarLayout(
+      sidebarPanel(
+        pickerInput("brand1", "Brand", choices = NULL),
+        uiOutput("var_ui1"),
+        uiOutput("pack_ui1"),
+        uiOutput("sup_ui1"),
+        uiOutput("yr_ui1")
+      ),
+      mainPanel(
+        tabsetPanel(
+          tabPanel("Trends",   withSpinner(plotlyOutput("trend1"))),
+          tabPanel("% Change (2023-2024)", withSpinner(plotlyOutput("pct1"))),
+          tabPanel("Summary",  withSpinner(DTOutput("sum1")))
+        )
+      )
+    )
+  ),
+
+  # — Market Share Analysis —
+tabPanel("Market Share Analysis", value = "Market Share Analysis",
+  sidebarLayout(
+    sidebarPanel(
+      fileInput("file2", "Select Data", accept = c(".xls", ".xlsx")),
+      uiOutput("err2"),
+      uiOutput("map2"),
+      actionButton("proc2", "Process"),
+      sliderInput("topN", "Top N Brands", 1, 20, 7),
+
+      # 🔽 NUEVO: Selector de marca objetivo
+      uiOutput("mbrand_ui"),
+
+      sliderInput("price_change2", "Price Change (%)", -50, 50, 0, step = 1),
+      actionButton("go2", "▶ Simulate", class = "btn-success")
+    ),
+    mainPanel(
+      tabsetPanel(id = "tabs2",
+        tabPanel("Preview",     DTOutput("preview2"), plotlyOutput("price2"), verbatimTextOutput("sum2")),
+        tabPanel("Total Sales", plotlyOutput("sales2")),
+        tabPanel("Share Hist.", plotlyOutput("share2")),
+        tabPanel("Simulation",
+          h3("Price Sensitivity Simulation"),
+          p("This tool allows you to simulate how market share would change if you adjust the price of a target brand."),
+          p("The simulation is based on historical data and estimated price-demand elasticities."),
+          withSpinner(plotlyOutput("sim2")),
+          DTOutput("table2"),
+          h4("Elasticity Estimates"),
+          DTOutput("elas2")
+        )
+      )
+    )
+  )
+),
+
+  # — Game Theory —
+  tabPanel("Game Theory", value="Game Theory",
+    sidebarLayout(
+      sidebarPanel(
+        fileInput("data_file","Select data", accept=c(".xls",".xlsx")),
+        selectInput("week", "Week",      choices=NULL),
+        selectInput("super","Supermarket",choices=NULL),
+        pickerInput("brands","Brands",choices=NULL,multiple=TRUE,
+                    options=pickerOptions(title="Elige marcas",liveSearch=TRUE)),
+        uiOutput("types_ui"),
+        sliderInput("prior_sd","Incert. prior (%)",0.01,0.5,0.1,step=0.01),
+        actionButton("go_gt","▶ Simulate Bayes",class="btn-success")
+      ),
+      mainPanel(
+        tabsetPanel(
+          tabPanel("Results", DTOutput("table_gt")),
+          tabPanel("Graph",    plotlyOutput("plot_gt"))
+        )
+      )
+    )
+  )
+)
+
+# — SERVER ---------------------
+server <- function(input, output, session) {
+
+  # 1) Welcome → Sales Dashboard
+  observeEvent(input$go_app, {
+  updateNavbarPage(session, "main_nav", selected = "Pricing")
+})
+  
+    # 2) Pricing  →  Sales Dashboard (o la pestaña que quieras)
+  observeEvent(input$plan_month, {
+    # Aquí podrías guardar en una variable de sesión que el usuario eligió el plan gratuito
+    updateNavbarPage(session, "main_nav", selected = "Requirements")
+  })
+
+  observeEvent(input$plan_year, {
+    # Podrías guardar que es 'premium', mostrar modal de pago, etc.
+    updateNavbarPage(session, "main_nav", selected = "Requirements")
+  })
+  
+  # 3) Requirements → Sales Dashboard
+  observeEvent(input$req_go, {
+    updateNavbarPage(session, "main_nav", selected = "Sales Dashboard")
+  })
+
+  # — Sales Dashboard Logic —
+  df_app1 <- read_excel("MARKETDYNAMICS_con_semanas_y_predicciones.xlsx") %>%
+    mutate(
+      value.sales = as.numeric(value.sales),
+      year        = as.character(year),
+      custom_week = factor(custom_week, levels=unique(custom_week))
+    )
+  observe({ updatePickerInput(session, "brand1", choices = unique(df_app1$brand)) })
+
+  output$var_ui1 <- renderUI({
+    req(input$brand1)
+    vs <- df_app1 %>% filter(brand==input$brand1) %>% pull(variant) %>% unique()
+    pickerInput("var1","Variant",choices=vs)
+  })
+  output$pack_ui1 <- renderUI({
+    req(input$var1)
+    ps <- df_app1 %>% filter(brand==input$brand1,variant==input$var1) %>% pull(pack.size) %>% unique()
+    pickerInput("pack1","Pack size",choices=ps)
+  })
+  output$sup_ui1 <- renderUI({
+    req(input$pack1)
+    ss <- df_app1 %>% filter(brand==input$brand1,variant==input$var1,pack.size==input$pack1) %>% pull(supermarket)%>%unique()
+    pickerInput("sup1","Supermarket",choices=ss)
+  })
+  output$yr_ui1 <- renderUI({
+    req(input$sup1)
+    ys <- df_app1 %>% filter(brand==input$brand1,variant==input$var1,pack.size==input$pack1,supermarket==input$sup1)%>%pull(year)%>%unique()
+    checkboxGroupButtons("yr1","Years",choices=ys,selected=ys)
+  })
+  df1f <- reactive({
+    req(input$yr1)
+    df_app1 %>% filter(
+      brand==input$brand1,
+      variant==input$var1,
+      pack.size==input$pack1,
+      supermarket==input$sup1,
+      year %in% input$yr1
+    )
+  })
+  output$trend1 <- renderPlotly({
+    df <- df1f(); validate(need(nrow(df)>0,"No data"))
+    ggplotly( ggplot(df,aes(custom_week,value.sales,color=year,group=year))+geom_line()+theme_minimal() )
+  })
+  output$pct1 <- renderPlotly({
+    df <- df_app1 %>% filter(
+      brand==input$brand1,variant==input$var1,pack.size==input$pack1,supermarket==input$sup1,
+      year %in% c("2023","2024")
+    ) %>% select(custom_week,year,value.sales) %>% pivot_wider(names_from=year,values_from=value.sales) %>%
+      mutate(pct=100*((`2024`-`2023`)/`2023`))
+    validate(need(nrow(df)>0,"No change"))
+    ggplotly( ggplot(df,aes(custom_week,pct))+geom_col(fill="#007700")+theme_minimal() )
+  })
+  output$sum1 <- renderDT({
+    df1f() %>% group_by(year) %>% summarise(Total=sum(value.sales,na.rm=TRUE)) %>%
+      datatable(options=list(dom="t")) %>% formatCurrency("Total","€")
+  })
+
+  # — Market Share Analysis Logic —
+raw2 <- reactive({
+  req(input$file2)
+  ext <- tolower(tools::file_ext(input$file2$name))
+  if (ext %in% c("xls", "xlsx")) read_excel(input$file2$datapath) else read.csv(input$file2$datapath, stringsAsFactors = FALSE)
+})
+
+val2 <- reactiveVal(list())
+
+observe({
+  val2(diagnose_data(raw2()))
+})
+
+output$err2 <- renderUI({
+  e <- val2()
+  if (length(e)) div(class = "alert alert-danger", tags$ul(lapply(e, tags$li)))
+})
+
+output$map2 <- renderUI({
+  req(raw2())
+  cols <- names(raw2())
+  tagList(
+    selectInput("mdate",  "Date",  cols),
+    selectInput("mbrand", "Brand", cols),
+    selectInput("msales", "Sales", cols),
+    selectInput("mprice", "Price", cols)
+  )
+})
+
+proc2 <- eventReactive(input$proc2, {
+  df <- raw2()
+  map <- list(date = input$mdate, brand = input$mbrand, sales = input$msales, price = input$mprice)
+  e <- validate_columns(df, map)
+  val2(e)
+  req(length(e) == 0)
+
+  df2 <- df %>%
+    rename(date = !!map$date, brand = !!map$brand, sales = !!map$sales, price = !!map$price) %>%
+    mutate(
+      date  = as.Date(date),
+      week  = floor_date(date, "week"),
+      sales = as.numeric(sales),
+      price = as.numeric(price)
+    ) %>%
+    filter(!is.na(sales) & sales > 0) %>%
+    group_by(week, brand) %>%
+    summarise(sales = sum(sales), price = mean(price), .groups = "drop")
+
+  elas <- estimate_price_elasticity(df2)
+  list(df2 = df2, elas = elas)
+})
+
+# NUEVO: UI dinámica para seleccionar la marca a simular
+output$mbrand_ui <- renderUI({
+  req(proc2())
+  brands <- unique(proc2()$df2$brand)
+  selectInput("mbrand", "Target Brand", choices = brands, selected = brands[1])
+})
+
+output$preview2 <- renderDT({
+  datatable(proc2()$df2)
+})
+
+output$price2 <- renderPlotly({
+  df <- proc2()$df2
+  ggplotly(ggplot(df, aes(week, price, color = brand)) + geom_line() + theme_minimal())
+})
+
+output$sum2 <- renderPrint({
+  df <- proc2()$df2
+  cat("Rows:", nrow(df), "\nBrands:", n_distinct(df$brand))
+})
+
+# Ejecutar simulación
+sim2 <- eventReactive(input$go2, {
+  req(proc2(), input$mbrand)
+  simulate_market_share(proc2()$df2, input$mbrand, input$price_change2, proc2()$elas)
+})
+
+output$sales2 <- renderPlotly({
+  df <- proc2()$df2 %>%
+    group_by(brand) %>%
+    summarise(total = sum(sales)) %>%
+    slice_max(total, n = input$topN)
+
+  ggplotly(ggplot(df, aes(reorder(brand, -total), total, fill = brand)) +
+    geom_col() +
+    theme_minimal() +
+    theme(legend.position = "none"))
+})
+
+output$share2 <- renderPlotly({
+  df <- proc2()$df2 %>%
+    group_by(week) %>%
+    mutate(share = sales / sum(sales))
+
+  ggplotly(ggplot(df, aes(week, share, color = brand)) +
+    geom_line() +
+    scale_y_continuous(labels = scales::percent) +
+    theme_minimal())
+})
+
+output$sim2 <- renderPlotly({
+  df <- sim2()
+  req(df)
+  long <- df %>%
+    select(brand, baseline_market_share, simulated_market_share) %>%
+    pivot_longer(-brand, names_to = "esc", values_to = "val") %>%
+    mutate(esc = factor(esc, levels = c("baseline_market_share", "simulated_market_share"),
+                        labels = c("Actual", "Simulado")))
+
+  ggplotly(ggplot(long, aes(reorder(brand, -val), val, fill = esc)) +
+    geom_col(position = "dodge") +
+    scale_y_continuous(labels = scales::percent) +
+    theme_minimal())
+})
+
+output$table2 <- renderDT({
+  df <- sim2()
+  req(df)
+  df %>%
+    select(brand, baseline_market_share, simulated_market_share, market_share_change_pct) %>%
+    datatable() %>%
+    formatPercentage(c(2, 3), 2) %>%
+    formatRound("market_share_change_pct", 2)
+})
+
+output$elas2 <- renderDT({
+  datatable(proc2()$elas)
+})
+
+
+  # — Game Theory Logic —
+  df_gt <- reactive({
+    req(input$data_file)
+    ext <- tolower(tools::file_ext(input$data_file$name))
+    stopifnot(ext %in% c("xls","xlsx"))
+    read_excel(input$data_file$datapath) %>%
+      rename_with(~gsub("\\.","_",tolower(.x)), everything()) %>%
+      mutate(custom_week = as.character(custom_week))
+  })
+
+  # 1) Al subir Excel → poblar Semana y Supermercado, limpiar Marcas
+  observeEvent(df_gt(), {
+    df <- df_gt()
+    updateSelectInput(session,"week",choices=sort(unique(df$custom_week)))
+    updateSelectInput(session,"super",choices=sort(unique(df$supermarket)))
+    updatePickerInput(session,"brands",choices=NULL,selected=character(0))
+  })
+
+  # 2) Tras elegir Semana + Super → poblar Marcas filtradas
+  observeEvent(list(input$week,input$super), {
+    req(input$week,input$super)
+    df <- df_gt() %>% filter(custom_week==input$week, supermarket==input$super)
+    updatePickerInput(session,"brands",
+                      choices=sort(unique(df$brand)),
+                      selected=character(0),
+                      options=pickerOptions(title="Elige marcas",liveSearch=TRUE))
+  })
+
+  # 3) Crear select para tipo de cada marca
+  output$types_ui <- renderUI({
+    req(input$brands)
+    lapply(input$brands, function(b) {
+      selectInput(paste0("type_",b),
+                  label = paste("Tipo de",b),
+                  choices = c("agresivo","moderado","conservador"),
+                  selected="moderado")
+    })
+  })
+
+  # 4) Ejecutar simulación Bayes
+  
+  observeEvent(input$go_gt, {
+    req(input$week,input$super,input$brands)
+    tipos <- sapply(input$brands, function(b) input[[paste0("type_",b)]], USE.NAMES=TRUE)
+    res <- simulate_bayes(df_gt(), input$week, input$super, input$brands, tipos, input$prior_sd)
+
+    output$table_gt <- renderDT({
+      datatable(res, options=list(dom="t",scrollX=TRUE),
+                colnames=c("Marca","Precio (€)","Share (%)","IC 5%","IC 95%"))
+    })
+    output$plot_gt <- renderPlotly({
+      p <- ggplot(res, aes(Marca, Market_share_estimado_pct, fill=Marca)) +
+           geom_col() +
+           geom_errorbar(aes(ymin=lo_pct,ymax=hi_pct), width=0.2) +
+           theme_minimal() +
+           theme(axis.text.x=element_text(angle=45,hjust=1),legend.position="none") +
+           labs(x="Marca",y="% Share (90% CI)")
+      ggplotly(p, tooltip=c("x","y","ymin","ymax"))
+    })
+  })
+}
+
+# — Lanzar la app —
+shinyApp(ui, server)
+
+```
+
+
+
+
+
+
+
+
+
+
